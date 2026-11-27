@@ -70,6 +70,7 @@
 #include <freerdp/version.h>
 #include <freerdp/client/utils/smartcard_cli.h>
 
+#include <openssl/ssl.h>
 #include <openssl/tls1.h>
 #include "cmdline.h"
 

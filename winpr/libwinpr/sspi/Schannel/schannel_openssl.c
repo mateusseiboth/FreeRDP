@@ -117,6 +117,64 @@ static const SSL_METHOD* get_method(BOOL server)
 #endif
 	}
 }
+WINPR_ATTR_NODISCARD
+static BOOL schannel_openssl_new_bio_pair(SCHANNEL_OPENSSL* context)
+{
+#if defined(OPENSSL_IS_BORINGSSL)
+	/* BoringSSL builds the BIO pair in one call. */
+	if (BIO_new_bio_pair(&context->bioRead, SCHANNEL_CB_MAX_TOKEN, &context->bioWrite,
+	                     SCHANNEL_CB_MAX_TOKEN) != 1)
+	{
+		WLog_ERR(TAG, "BIO_new_bio_pair failed");
+		return FALSE;
+	}
+	return TRUE;
+#else
+	int status = 0;
+
+	context->bioRead = BIO_new(BIO_s_mem());
+
+	if (!context->bioRead)
+	{
+		WLog_ERR(TAG, "BIO_new failed");
+		return FALSE;
+	}
+
+	status = BIO_set_write_buf_size(context->bioRead, SCHANNEL_CB_MAX_TOKEN);
+
+	if (status != 1)
+	{
+		WLog_ERR(TAG, "BIO_set_write_buf_size on bioRead failed");
+		return FALSE;
+	}
+
+	context->bioWrite = BIO_new(BIO_s_mem());
+
+	if (!context->bioWrite)
+	{
+		WLog_ERR(TAG, "BIO_new failed");
+		return FALSE;
+	}
+
+	status = BIO_set_write_buf_size(context->bioWrite, SCHANNEL_CB_MAX_TOKEN);
+
+	if (status != 1)
+	{
+		WLog_ERR(TAG, "BIO_set_write_buf_size on bioWrite failed");
+		return FALSE;
+	}
+
+	status = BIO_make_bio_pair(context->bioRead, context->bioWrite);
+
+	if (status != 1)
+	{
+		WLog_ERR(TAG, "BIO_make_bio_pair failed");
+		return FALSE;
+	}
+	return TRUE;
+#endif
+}
+
 int schannel_openssl_client_init(SCHANNEL_OPENSSL* context)
 {
 	int status = 0;
@@ -164,45 +222,8 @@ int schannel_openssl_client_init(SCHANNEL_OPENSSL* context)
 		goto fail;
 	}
 
-	context->bioRead = BIO_new(BIO_s_mem());
-
-	if (!context->bioRead)
-	{
-		WLog_ERR(TAG, "BIO_new failed");
+	if (!schannel_openssl_new_bio_pair(context))
 		goto fail;
-	}
-
-	status = BIO_set_write_buf_size(context->bioRead, SCHANNEL_CB_MAX_TOKEN);
-
-	if (status != 1)
-	{
-		WLog_ERR(TAG, "BIO_set_write_buf_size on bioRead failed");
-		goto fail;
-	}
-
-	context->bioWrite = BIO_new(BIO_s_mem());
-
-	if (!context->bioWrite)
-	{
-		WLog_ERR(TAG, "BIO_new failed");
-		goto fail;
-	}
-
-	status = BIO_set_write_buf_size(context->bioWrite, SCHANNEL_CB_MAX_TOKEN);
-
-	if (status != 1)
-	{
-		WLog_ERR(TAG, "BIO_set_write_buf_size on bioWrite failed");
-		goto fail;
-	}
-
-	status = BIO_make_bio_pair(context->bioRead, context->bioWrite);
-
-	if (status != 1)
-	{
-		WLog_ERR(TAG, "BIO_make_bio_pair failed");
-		goto fail;
-	}
 
 	SSL_set_bio(context->ssl, context->bioRead, context->bioWrite);
 	context->ReadBuffer = (BYTE*)malloc(SCHANNEL_CB_MAX_TOKEN);
@@ -303,45 +324,8 @@ int schannel_openssl_server_init(SCHANNEL_OPENSSL* context)
 		goto fail;
 	}
 
-	context->bioRead = BIO_new(BIO_s_mem());
-
-	if (!context->bioRead)
-	{
-		WLog_ERR(TAG, "BIO_new failed");
+	if (!schannel_openssl_new_bio_pair(context))
 		goto fail;
-	}
-
-	status = BIO_set_write_buf_size(context->bioRead, SCHANNEL_CB_MAX_TOKEN);
-
-	if (status != 1)
-	{
-		WLog_ERR(TAG, "BIO_set_write_buf_size failed for bioRead");
-		goto fail;
-	}
-
-	context->bioWrite = BIO_new(BIO_s_mem());
-
-	if (!context->bioWrite)
-	{
-		WLog_ERR(TAG, "BIO_new failed");
-		goto fail;
-	}
-
-	status = BIO_set_write_buf_size(context->bioWrite, SCHANNEL_CB_MAX_TOKEN);
-
-	if (status != 1)
-	{
-		WLog_ERR(TAG, "BIO_set_write_buf_size failed for bioWrite");
-		goto fail;
-	}
-
-	status = BIO_make_bio_pair(context->bioRead, context->bioWrite);
-
-	if (status != 1)
-	{
-		WLog_ERR(TAG, "BIO_make_bio_pair failed");
-		goto fail;
-	}
 
 	SSL_set_bio(context->ssl, context->bioRead, context->bioWrite);
 	context->ReadBuffer = (BYTE*)malloc(SCHANNEL_CB_MAX_TOKEN);

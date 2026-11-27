@@ -20,6 +20,8 @@
 #include <freerdp/config.h>
 #include <freerdp/utils/http.h>
 
+#include <errno.h>
+
 #include <winpr/assert.h>
 #include <winpr/string.h>
 
@@ -162,6 +164,39 @@ BOOL freerdp_http_request(const char* url, const char* body, long* status_code, 
 
 		SSL_CTX_set_mode(ssl_ctx, SSL_MODE_AUTO_RETRY);
 
+#if defined(OPENSSL_IS_BORINGSSL)
+		/* BoringSSL has no BIO_new_ssl_connect: connect a socket BIO and give it to the
+		 * SSL object, then wrap that in an SSL BIO. */
+		{
+			BIO* conn = BIO_new_connect(hostname);
+			if (!conn || (BIO_set_conn_port(conn, "https") <= 0))
+			{
+				BIO_free_all(conn);
+				log_errors(log, "could not set up connection");
+				goto out;
+			}
+
+			ssl = SSL_new(ssl_ctx);
+			if (!ssl)
+			{
+				BIO_free_all(conn);
+				log_errors(log, "could not get ssl");
+				goto out;
+			}
+			SSL_set_connect_state(ssl);
+			SSL_set_bio(ssl, conn, conn);
+
+			bio = BIO_new(BIO_f_ssl());
+			if (!bio)
+			{
+				SSL_free(ssl);
+				ssl = nullptr;
+				log_errors(log, "could not set up connection");
+				goto out;
+			}
+			BIO_set_ssl(bio, ssl, BIO_CLOSE);
+		}
+#else
 		bio = BIO_new_ssl_connect(ssl_ctx);
 		if (!bio)
 		{
@@ -187,6 +222,7 @@ BOOL freerdp_http_request(const char* url, const char* body, long* status_code, 
 			log_errors(log, "could not get ssl");
 			goto out;
 		}
+#endif
 
 		if (!SSL_set_tlsext_host_name(ssl, hostname))
 		{

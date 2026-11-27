@@ -114,7 +114,8 @@ static char* makecert_read_str(BIO* bio, size_t* pOffset)
 		length = new_len;
 		x509_str = new_str;
 		ERR_clear_error();
-#if OPENSSL_VERSION_NUMBER >= 0x10101000L && !defined(LIBRESSL_VERSION_NUMBER)
+#if OPENSSL_VERSION_NUMBER >= 0x10101000L && !defined(LIBRESSL_VERSION_NUMBER) && \
+    !defined(OPENSSL_IS_BORINGSSL)
 		status = BIO_read_ex(bio, &x509_str[offset], length - offset, &readBytes);
 #else
 		status = BIO_read(bio, &x509_str[offset], length - offset);
@@ -199,8 +200,14 @@ static int x509_add_ext(X509* cert, int nid, char* value)
 	if (!cert || !value)
 		return 0;
 
-	X509V3_set_ctx_nodb(&ctx) X509V3_set_ctx(&ctx, cert, cert, nullptr, nullptr, 0);
+	X509V3_set_ctx_nodb(&ctx);
+	X509V3_set_ctx(&ctx, cert, cert, nullptr, nullptr, 0);
+#if defined(OPENSSL_IS_BORINGSSL)
+	/* X509V3_EXT_conf_nid lives in BoringSSL's decrepit library. */
+	ext = X509V3_EXT_nconf_nid(nullptr, &ctx, nid, value);
+#else
 	ext = X509V3_EXT_conf_nid(nullptr, &ctx, nid, value);
+#endif
 
 	if (!ext)
 		return 0;

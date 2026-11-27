@@ -20,6 +20,8 @@
 
 #include <freerdp/config.h>
 
+#include <errno.h>
+
 #include "settings.h"
 
 #include <winpr/crt.h>

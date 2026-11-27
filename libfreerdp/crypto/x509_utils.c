@@ -29,6 +29,8 @@
 
 #include <freerdp/config.h>
 
+#include "opensslcompat.h"
+
 #include <winpr/crt.h>
 #include <winpr/string.h>
 #include <winpr/assert.h>
@@ -839,7 +841,7 @@ BOOL x509_utils_check_eku(const X509* xcert, int nid)
 	WINPR_PRAGMA_DIAG_IGNORED_CAST_FUNCTION_TYPE
 	sk_ASN1_OBJECT_set_cmp_func(oid_stack, asn1_object_cmp);
 	WINPR_PRAGMA_DIAG_POP
-	if (sk_ASN1_OBJECT_find(oid_stack, oid) >= 0)
+	if (freerdp_sk_ASN1_OBJECT_find(oid_stack, oid) >= 0)
 		ret = TRUE;
 
 	sk_ASN1_OBJECT_pop_free(oid_stack, ASN1_OBJECT_free);
@@ -922,7 +924,8 @@ static WINPR_MD_TYPE hash_nid_to_winpr(int hash_nid)
 			return WINPR_MD_SHA512;
 		case NID_ripemd160:
 			return WINPR_MD_RIPEMD160;
-#if (OPENSSL_VERSION_NUMBER >= 0x1010101fL) && !defined(LIBRESSL_VERSION_NUMBER)
+#if (OPENSSL_VERSION_NUMBER >= 0x1010101fL) && !defined(LIBRESSL_VERSION_NUMBER) && \
+    !defined(OPENSSL_IS_BORINGSSL)
 		case NID_sha3_224:
 			return WINPR_MD_SHA3_224;
 		case NID_sha3_256:

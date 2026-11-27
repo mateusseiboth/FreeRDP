@@ -625,7 +625,12 @@ char* freerdp_key_get_pem(const rdpPrivateKey* key, size_t* plen, const char* pa
 
 	const EVP_CIPHER* enc = nullptr;
 	if (password)
+#if defined(OPENSSL_IS_BORINGSSL)
+		/* XTS lives in BoringSSL's decrepit library, which Android leaves out. */
+		enc = EVP_aes_256_cbc();
+#else
 		enc = EVP_aes_256_xts();
+#endif
 
 	const int status = PEM_write_bio_PrivateKey(bio, key->evp, enc, nullptr, 0, nullptr,
 	                                            WINPR_CAST_CONST_PTR_AWAY(password, void*));

@@ -68,6 +68,66 @@ FREERDP_LOCAL void RSA_get0_key(const RSA* r, const BIGNUM** n, const BIGNUM** e
 #endif /* OPENSSL < 1.1.0 || LIBRESSL */
 #endif /* WITH_OPENSSL */
 
+#if defined(OPENSSL_IS_BORINGSSL)
+#include <openssl/bio.h>
+#include <openssl/ssl.h>
+
+/* BoringSSL keeps the OpenSSL 1.1 API but leaves out some BIO helpers and the
+ * SSL BIO controls FreeRDP relies on. These map them onto what it has. */
+#ifndef BIO_C_GET_SSL
+#define BIO_C_GET_SSL 110
+#endif
+#ifndef BIO_get_ssl
+#define BIO_get_ssl(b, sslp) BIO_ctrl(b, BIO_C_GET_SSL, 0, (char*)(sslp))
+#endif
+#ifndef BIO_do_handshake
+#define BIO_do_handshake(b) BIO_ctrl(b, BIO_C_DO_STATE_MACHINE, 0, NULL)
+#endif
+#ifndef BIO_RR_SSL_X509_LOOKUP
+#define BIO_RR_SSL_X509_LOOKUP 0x01
+#endif
+#ifndef SSL_in_connect_init
+#define SSL_in_connect_init(s) (SSL_in_init(s) && !SSL_is_server(s))
+#endif
+#ifndef SSL_in_accept_init
+#define SSL_in_accept_init(s) (SSL_in_init(s) && SSL_is_server(s))
+#endif
+#ifndef BIO_s_secmem
+#define BIO_s_secmem BIO_s_mem
+#endif
+
+/* BIO_set_next replaces the next BIO of the chain; BIO_pop detaches it and
+ * BIO_push appends the new one to the now single element chain. */
+static inline void BIO_set_next(BIO* bio, BIO* next)
+{
+	(void)BIO_pop(bio);
+	if (next)
+		(void)BIO_push(bio, next);
+}
+
+/* BoringSSL's BIO_push does not send BIO_CTRL_PUSH to the BIO, which is where
+ * the TLS BIO attaches the transport to its SSL object. */
+static inline BIO* freerdp_bio_push_notify(BIO* bio, BIO* next)
+{
+	BIO* rc = BIO_push(bio, next);
+	(void)BIO_ctrl(bio, BIO_CTRL_PUSH, 0, next);
+	return rc;
+}
+
+/* OpenSSL returns the index of the match, BoringSSL a found flag with the index
+ * in an out parameter. */
+static inline int freerdp_sk_ASN1_OBJECT_find(STACK_OF(ASN1_OBJECT) * sk, ASN1_OBJECT* obj)
+{
+	size_t index = 0;
+	if (!sk_ASN1_OBJECT_find(sk, &index, obj))
+		return -1;
+	return (int)index;
+}
+#else
+#define freerdp_bio_push_notify(bio, next) BIO_push(bio, next)
+#define freerdp_sk_ASN1_OBJECT_find(sk, obj) sk_ASN1_OBJECT_find(sk, obj)
+#endif /* OPENSSL_IS_BORINGSSL */
+
 /* Drop in replacement for older OpenSSL and LibRESSL */
 #if defined(LIBRESSL_VERSION_NUMBER) || \
     (defined(OPENSSL_VERSION_NUMBER) && (OPENSSL_VERSION_NUMBER < 0x1010000fL))
