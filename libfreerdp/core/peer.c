@@ -1550,6 +1550,8 @@ BOOL freerdp_peer_context_new_ex(freerdp_peer* client, const rdpSettings* settin
 	rdpRdp* rdp = nullptr;
 	rdpContext* context = nullptr;
 	BOOL ret = TRUE;
+	/* What was being set up, for the log when it fails. */
+	const char* step = "context";
 
 	if (!client)
 		return FALSE;
@@ -1561,23 +1563,28 @@ BOOL freerdp_peer_context_new_ex(freerdp_peer* client, const rdpSettings* settin
 	client->context = context;
 	context->peer = client;
 	context->ServerMode = TRUE;
+	step = "log";
 	context->log = WLog_Get(TAG);
 	if (!context->log)
 		goto fail;
 
 	if (settings)
 	{
+		step = "settings copy";
 		context->settings = freerdp_settings_clone(settings);
 		if (!context->settings)
 			goto fail;
 	}
 
+	step = "stream dump";
 	context->dump = stream_dump_new();
 	if (!context->dump)
 		goto fail;
+	step = "metrics";
 	if (!(context->metrics = metrics_new(context)))
 		goto fail;
 
+	step = "rdp (rdp_new)";
 	if (!(rdp = rdp_new(context)))
 		goto fail;
 
@@ -1608,6 +1615,7 @@ BOOL freerdp_peer_context_new_ex(freerdp_peer* client, const rdpSettings* settin
 		goto fail;
 	}
 
+	step = "transport (socket)";
 	if (!freerdp_peer_transport_setup(client))
 		goto fail;
 
@@ -1615,6 +1623,7 @@ BOOL freerdp_peer_context_new_ex(freerdp_peer* client, const rdpSettings* settin
 	client->DrainOutputBuffer = freerdp_peer_drain_output_buffer;
 	client->HasMoreToRead = freerdp_peer_has_more_to_read;
 	client->LicenseCallback = freerdp_peer_nolicense;
+	step = "ContextNew callback";
 	IFCALLRET(client->ContextNew, ret, client, client->context);
 
 	if (!ret)
@@ -1622,7 +1631,7 @@ BOOL freerdp_peer_context_new_ex(freerdp_peer* client, const rdpSettings* settin
 	return TRUE;
 
 fail:
-	WLog_ERR(TAG, "ContextNew callback failed");
+	WLog_ERR(TAG, "peer context setup failed: %s", step);
 	freerdp_peer_context_free(client);
 	return FALSE;
 }

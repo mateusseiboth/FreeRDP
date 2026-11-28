@@ -1082,10 +1082,6 @@ static bool setup(void)
 
 static void wtsCloseVCM(WTSVirtualChannelManager* vcm, bool closeDrdynvc)
 {
-	WINPR_ASSERT(vcm);
-
-	HashTable_Lock(g_ServerHandles);
-
 /* clang analyzer does not like the check for INVALID_HANDLE_VALUE and considers the path not taken,
  * leading to false positives on memory leaks. */
 #ifdef __clang_analyzer__
@@ -1093,22 +1089,24 @@ static void wtsCloseVCM(WTSVirtualChannelManager* vcm, bool closeDrdynvc)
 #else
 	const BOOL valid = (vcm != nullptr) && (vcm != INVALID_HANDLE_VALUE);
 #endif
-	if (valid)
+	/* A peer whose context failed before WTSOpenServer has no manager to close, and when no
+	 * manager was ever opened the handle table does not exist yet. */
+	if (!valid || !g_ServerHandles)
+		return;
+
+	HashTable_Lock(g_ServerHandles);
+	HashTable_Remove(g_ServerHandles, (void*)(UINT_PTR)vcm->SessionId);
+	HashTable_Free(vcm->dynamicVirtualChannels);
+
+	if (vcm->drdynvc_channel)
 	{
-		HashTable_Remove(g_ServerHandles, (void*)(UINT_PTR)vcm->SessionId);
-
-		HashTable_Free(vcm->dynamicVirtualChannels);
-
-		if (vcm->drdynvc_channel)
-		{
-			if (closeDrdynvc)
-				(void)WTSVirtualChannelClose(vcm->drdynvc_channel);
-			vcm->drdynvc_channel = nullptr;
-		}
-
-		MessageQueue_Free(vcm->queue);
-		free(vcm);
+		if (closeDrdynvc)
+			(void)WTSVirtualChannelClose(vcm->drdynvc_channel);
+		vcm->drdynvc_channel = nullptr;
 	}
+
+	MessageQueue_Free(vcm->queue);
+	free(vcm);
 	HashTable_Unlock(g_ServerHandles);
 }
 

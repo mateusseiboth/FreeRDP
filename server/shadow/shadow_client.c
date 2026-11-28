@@ -248,7 +248,9 @@ static void shadow_client_context_free(freerdp_peer* peer, rdpContext* context)
 
 	/* Clear queued messages and free resource */
 	MessageQueue_Free(client->MsgQueue);
-	WTSCloseServer(client->vcm);
+	/* The context may fail before the manager exists (see freerdp_peer_context_new_ex). */
+	if (client->vcm && (client->vcm != INVALID_HANDLE_VALUE))
+		WTSCloseServer(client->vcm);
 	region16_uninit(&(client->invalidRegion));
 	DeleteCriticalSection(&(client->lock));
 
@@ -334,27 +336,34 @@ static BOOL shadow_client_context_new(freerdp_peer* peer, rdpContext* context)
 	client->mayView = server->mayView;
 	client->mayInteract = server->mayInteract;
 
+	/* What was being set up, for the log when it fails: the peer only says ContextNew failed. */
+	const char* step = "client lock";
 	if (!InitializeCriticalSectionAndSpinCount(&(client->lock), 4000))
 		goto fail;
 
 	region16_init(&(client->invalidRegion));
+	step = "virtual channel manager (WTSOpenServer)";
 	client->vcm = WTSOpenServerA((LPSTR)peer->context);
 
 	if (!client->vcm || client->vcm == INVALID_HANDLE_VALUE)
 		goto fail;
 
+	step = "message queue";
 	if (!(client->MsgQueue = MessageQueue_New(&cb)))
 		goto fail;
 
+	step = "encoder";
 	if (!(client->encoder = shadow_encoder_new(client)))
 		goto fail;
 
+	step = "client list";
 	if (!ArrayList_Append(server->clients, (void*)client))
 		goto fail;
 
 	return TRUE;
 
 fail:
+	WLog_ERR(TAG, "setting up the client failed: %s", step);
 	shadow_client_context_free(peer, context);
 	return FALSE;
 }
