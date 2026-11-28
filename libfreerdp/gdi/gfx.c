@@ -791,14 +791,21 @@ static UINT gdi_SurfaceCommand_AVC420(rdpGdi* gdi, RdpgfxClientContext* context,
 		return CHANNEL_RC_OK;
 	}
 
-	for (UINT32 i = 0; i < meta->numRegionRects; i++)
+	/* A late picture (decoder latency) was drawn whole: all of the surface changed. */
+	const RECTANGLE_16 whole = { 0, 0, (UINT16)MIN(UINT16_MAX, surface->width),
+		                         (UINT16)MIN(UINT16_MAX, surface->height) };
+	const BOOL drawnWhole = (rc == AVC420_WHOLE_PICTURE);
+	const RECTANGLE_16* drawn = drawnWhole ? &whole : meta->regionRects;
+	const UINT32 drawnCount = drawnWhole ? 1 : meta->numRegionRects;
+
+	for (UINT32 i = 0; i < drawnCount; i++)
 	{
-		if (!gdi_surface_invalidate_rect(surface, &(meta->regionRects[i])))
+		if (!gdi_surface_invalidate_rect(surface, &drawn[i]))
 			goto fail;
 	}
 
 	status = IFCALLRESULT(CHANNEL_RC_OK, context->UpdateSurfaceArea, context, surface->surfaceId,
-	                      meta->numRegionRects, meta->regionRects);
+	                      drawnCount, drawn);
 
 	if (status != CHANNEL_RC_OK)
 		goto fail;

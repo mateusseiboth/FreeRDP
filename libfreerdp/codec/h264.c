@@ -200,11 +200,18 @@ INT32 avc420_decompress(H264_CONTEXT* h264, const BYTE* pSrcData, UINT32 SrcSize
 	pYUVData[0] = h264->pYUVData[0];
 	pYUVData[1] = h264->pYUVData[1];
 	pYUVData[2] = h264->pYUVData[2];
+
+	/* A picture that comes out late belongs to an earlier frame, whose regions are gone: the
+	 * picture is the whole reconstructed surface, so all of it is drawn (AVC420_WHOLE_PICTURE). */
+	const RECTANGLE_16 whole = { 0, 0, (UINT16)MIN(h264->YUVWidth, nDstWidth),
+		                         (UINT16)MIN(h264->YUVHeight, nDstHeight) };
+	const BOOL delayed = h264->pictureDelayed;
 	if (!yuv420_context_decode(h264->yuv, pYUVData, h264->iStride, h264->YUVHeight, DstFormat,
-	                           pDstData, nDstStep, regionRects, numRegionRects))
+	                           pDstData, nDstStep, delayed ? &whole : regionRects,
+	                           delayed ? 1 : numRegionRects))
 		return -1002;
 
-	return 1;
+	return delayed ? AVC420_WHOLE_PICTURE : 1;
 }
 
 WINPR_ATTR_NODISCARD
@@ -512,7 +519,7 @@ INT32 avc420_compress(H264_CONTEXT* h264, const BYTE* pSrcData, DWORD SrcFormat,
 	                    h264->iStride, 0, meta))
 		goto fail;
 
-	if (meta->numRegionRects == 0)
+	if ((meta->numRegionRects == 0) && !h264->encodeUnchanged)
 	{
 		rc = 0;
 		goto fail;
@@ -1088,6 +1095,9 @@ BOOL h264_context_set_option(H264_CONTEXT* h264, H264_CONTEXT_OPTION option, UIN
 		case H264_CONTEXT_OPTION_USAGETYPE:
 			h264->UsageType = value;
 			return TRUE;
+		case H264_CONTEXT_OPTION_ENCODE_UNCHANGED:
+			h264->encodeUnchanged = (value != 0);
+			return TRUE;
 		case H264_CONTEXT_OPTION_HW_ACCEL:
 #ifdef WITH_APPLE_VIDEOTOOLBOX
 			/* VideoToolbox follows Apple's decoder-selection policy;
@@ -1122,6 +1132,8 @@ UINT32 h264_context_get_option(H264_CONTEXT* h264, H264_CONTEXT_OPTION option)
 			return h264->QP;
 		case H264_CONTEXT_OPTION_USAGETYPE:
 			return h264->UsageType;
+		case H264_CONTEXT_OPTION_ENCODE_UNCHANGED:
+			return h264->encodeUnchanged;
 		case H264_CONTEXT_OPTION_HW_ACCEL:
 			return h264->hwAccel;
 		default:

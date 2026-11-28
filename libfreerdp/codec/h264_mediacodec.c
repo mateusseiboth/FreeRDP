@@ -133,7 +133,8 @@ typedef struct
 	/* The first frames each way are logged at INFO: what the codec really does on a device. */
 	int encodedLogged;
 	int decodedLogged;
-	int64_t decodeIndex; /* monotonic source for decoder input timestamps */
+	int64_t decodeIndex;  /* monotonic source for decoder input timestamps */
+	int64_t lastInputPts; /* timestamp of the frame given to the decoder last */
 } H264_CONTEXT_MEDIACODEC;
 
 /* Largest encoded frame the decoder takes in one input buffer: a raw 1080p I420 frame, which an
@@ -1055,6 +1056,23 @@ static int mediacodec_compress(H264_CONTEXT* h264, const BYTE** pSrcYuv, const U
 	}
 }
 
+/* Software decoders (c2.android.avc.decoder) hold pictures back whatever low-latency says: the
+ * picture that comes out then belongs to an earlier input, which the caller must know to draw it
+ * whole instead of with the regions of the current frame. */
+static void mediacodec_note_delay(H264_CONTEXT* h264, H264_CONTEXT_MEDIACODEC* sys,
+                                  int64_t outputPts)
+{
+	const int64_t frameUs = 1000000 / MEDIACODEC_DEFAULT_FRAMERATE;
+	const int64_t inputPts = sys->lastInputPts;
+	const BOOL delayed = outputPts < inputPts;
+	if (delayed && !h264->pictureDelayed)
+		WLog_Print(h264->log, WLOG_INFO,
+		           "MediaCodec decoder gives pictures %" PRId64
+		           " frames late: drawing each one whole",
+		           (inputPts - outputPts) / frameUs);
+	h264->pictureDelayed = delayed;
+}
+
 /* The first pictures out of the decoder, at INFO: layout and a few samples of each plane. */
 static void mediacodec_log_decoded(H264_CONTEXT* h264, H264_CONTEXT_MEDIACODEC* sys,
                                    const BYTE** pYUVData, const UINT32* iStride, int32_t size)
@@ -1193,6 +1211,7 @@ static int mediacodec_decompress(H264_CONTEXT* h264, const BYTE* pSrcData, UINT3
 			/* A frame split over buffers says so, or each piece is decoded as a whole frame. */
 			const uint32_t flags =
 			    (inputBufferCurrnetOffset < SrcSize) ? MEDIACODEC_BUFFER_FLAG_PARTIAL_FRAME : 0;
+			sys->lastInputPts = (int64_t)pts;
 			const media_status_t status = AMediaCodec_queueInputBuffer(
 			    sys->decoder, inputBufferId, 0, numberOfBytesToCopy, pts, flags);
 			if (status != AMEDIA_OK)
@@ -1308,6 +1327,7 @@ static int mediacodec_decompress(H264_CONTEXT* h264, const BYTE* pSrcData, UINT3
 
 				h264->YUVWidth = (UINT32)sys->outputWidth;
 				h264->YUVHeight = (UINT32)sys->outputHeight;
+				mediacodec_note_delay(h264, sys, bufferInfo.presentationTimeUs);
 				mediacodec_log_decoded(h264, sys, (const BYTE**)pYUVData, iStride,
 				                       bufferInfo.size);
 				break;

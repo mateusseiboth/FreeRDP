@@ -80,6 +80,9 @@ extern "C"
 		YUV_CONTEXT* yuv;
 
 		BOOL encodingBuffer;
+		BOOL encodeUnchanged;
+		/* decoder: the last picture out belongs to an earlier input than the one just given */
+		BOOL pictureDelayed;
 		BOOL firstLumaFrameDone;
 		BOOL firstChromaFrameDone;
 
