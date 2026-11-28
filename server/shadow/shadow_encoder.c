@@ -282,7 +282,9 @@ static int shadow_encoder_init_h264(rdpShadowEncoder* encoder)
 	encoder->codecs |= FREERDP_CODEC_AVC420 | FREERDP_CODEC_AVC444;
 	return 1;
 fail:
+	/* Cleared, or the uninit (and a later prepare) would use the freed context. */
 	h264_context_free(encoder->h264);
+	encoder->h264 = nullptr;
 	return -1;
 }
 

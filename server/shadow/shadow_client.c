@@ -1813,6 +1813,65 @@ static BOOL shadow_avc420_enabled(const rdpShadowClient* client)
 	return (client->confirmedCaps.flags & RDPGFX_CAPS_FLAG_AVC420_ENABLED) != 0;
 }
 
+#ifdef WITH_GFX_H264
+/* The GFX codec the client gets once H.264 is off, in the order send_surface_gfx tries them. */
+static const char* get_codec_without_h264(const rdpSettings* settings)
+{
+	if (freerdp_settings_get_bool(settings, FreeRDP_RemoteFxCodec) &&
+	    (freerdp_settings_get_uint32(settings, FreeRDP_RemoteFxCodecId) != 0))
+		return "RemoteFX";
+	if (freerdp_settings_get_bool(settings, FreeRDP_GfxProgressive))
+		return "progressive";
+	if (freerdp_settings_get_bool(settings, FreeRDP_GfxPlanar))
+		return "planar";
+	return "uncompressed";
+}
+
+/* The H.264 encoder failed (none on the system, a configuration it refuses, no hardware): the
+ * client goes on with the other GFX codecs instead of losing the session. */
+WINPR_ATTR_NODISCARD
+static BOOL shadow_client_disable_h264(rdpShadowClient* client)
+{
+	rdpSettings* settings = client->context.settings;
+	WLog_WARN(TAG, "no H.264 encoder, using %s", get_codec_without_h264(settings));
+	return freerdp_settings_set_bool(settings, FreeRDP_GfxAVC444v2, FALSE) &&
+	       freerdp_settings_set_bool(settings, FreeRDP_GfxAVC444, FALSE) &&
+	       freerdp_settings_set_bool(settings, FreeRDP_GfxH264, FALSE);
+}
+
+typedef BOOL (*shadow_send_h264_fn)(rdpShadowClient* client, const BYTE* pSrcData, UINT32 nSrcStep,
+                                    UINT32 SrcFormat, UINT16 nWidth, UINT16 nHeight,
+                                    RDPGFX_SURFACE_COMMAND* cmd,
+                                    const RDPGFX_START_FRAME_PDU* cmdstart,
+                                    const RDPGFX_END_FRAME_PDU* cmdend);
+
+/* Sends the frame with AVC444 or AVC420 when the client has them: 1 sent, 0 not with H.264
+ * (off, or just turned off after a failure), -1 error. */
+WINPR_ATTR_NODISCARD
+static int shadow_client_try_h264(rdpShadowClient* client, const BYTE* pSrcData, UINT32 nSrcStep,
+                                  UINT32 SrcFormat, UINT16 nWidth, UINT16 nHeight,
+                                  RDPGFX_SURFACE_COMMAND* cmd,
+                                  const RDPGFX_START_FRAME_PDU* cmdstart,
+                                  const RDPGFX_END_FRAME_PDU* cmdend)
+{
+	const rdpSettings* settings = client->context.settings;
+	const BOOL GfxAVC444v2 = freerdp_settings_get_bool(settings, FreeRDP_GfxAVC444v2);
+	const BOOL avc444 = (GfxAVC444v2 || freerdp_settings_get_bool(settings, FreeRDP_GfxAVC444)) &&
+	                    shadow_avc444_enabled(client);
+	const BOOL avc420 = !avc444 && freerdp_settings_get_bool(settings, FreeRDP_GfxH264) &&
+	                    shadow_avc420_enabled(client);
+	if (!avc444 && !avc420)
+		return 0;
+
+	if (avc444)
+		cmd->codecId = GfxAVC444v2 ? RDPGFX_CODECID_AVC444v2 : RDPGFX_CODECID_AVC444;
+	const shadow_send_h264_fn send = avc444 ? shadow_client_send_avc444 : shadow_client_send_avc420;
+	if (send(client, pSrcData, nSrcStep, SrcFormat, nWidth, nHeight, cmd, cmdstart, cmdend))
+		return 1;
+	return shadow_client_disable_h264(client) ? 0 : -1;
+}
+#endif
+
 /**
  * Function description
  *
@@ -1878,25 +1937,10 @@ static BOOL shadow_client_send_surface_gfx(rdpShadowClient* client, const BYTE* 
 
 	const UINT32 id = freerdp_settings_get_uint32(settings, FreeRDP_RemoteFxCodecId);
 #ifdef WITH_GFX_H264
-	const BOOL GfxH264 = freerdp_settings_get_bool(settings, FreeRDP_GfxH264);
-	const BOOL GfxAVC444 = freerdp_settings_get_bool(settings, FreeRDP_GfxAVC444);
-	const BOOL GfxAVC444v2 = freerdp_settings_get_bool(settings, FreeRDP_GfxAVC444v2);
-	if (GfxAVC444 || GfxAVC444v2)
-	{
-		if (shadow_avc444_enabled(client))
-		{
-			cmd.codecId = GfxAVC444v2 ? RDPGFX_CODECID_AVC444v2 : RDPGFX_CODECID_AVC444;
-			return shadow_client_send_avc444(client, pSrcData, nSrcStep, SrcFormat, nWidth, nHeight,
-			                                 &cmd, &cmdstart, &cmdend);
-		}
-	}
-
-	if (GfxH264 && shadow_avc420_enabled(client))
-	{
-		return shadow_client_send_avc420(client, pSrcData, nSrcStep, SrcFormat, nWidth, nHeight,
-		                                 &cmd, &cmdstart, &cmdend);
-	}
-
+	const int h264 = shadow_client_try_h264(client, pSrcData, nSrcStep, SrcFormat, nWidth, nHeight,
+	                                        &cmd, &cmdstart, &cmdend);
+	if (h264 != 0)
+		return h264 > 0;
 #endif
 	if (freerdp_settings_get_bool(settings, FreeRDP_RemoteFxCodec) && (id != 0))
 	{
