@@ -12,6 +12,7 @@ CMake generates (version, build flags, config) are copied to android/gen/. Sourc
 architecture builds (SSE, AVX2, NEON) land in that architecture's block.
 """
 import json
+import os
 import re
 import shutil
 import sys
@@ -90,7 +91,8 @@ def map_include(path, build):
         if path == b:
             return dest
     if path.startswith(str(ROOT)):
-        return str(Path(path).relative_to(ROOT)) or "."
+        # Soong wants clean paths: no "..", no trailing "."
+        return os.path.normpath(str(Path(path).relative_to(ROOT)))
     return None
 
 

@@ -160,9 +160,9 @@ cc_library_static {
         "include",
         "channels/remdesk/common",
         "channels/rdpsnd/common",
-        "channels/rdpgfx/server/..",
-        "channels/encomsp/server/..",
-        "channels/disp/server/..",
+        "channels/rdpgfx",
+        "channels/encomsp",
+        "channels/disp",
     ],
 }
 
