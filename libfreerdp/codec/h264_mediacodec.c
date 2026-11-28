@@ -64,6 +64,9 @@ static const char* MEDIACODEC_KEY_CROP_BOTTOM = "crop-bottom";
 /* Dequeue timeouts in microseconds; output may lag a frame while the pipeline primes */
 static const int64_t MEDIACODEC_INPUT_DEQUEUE_TIMEOUT = 10000;
 static const int64_t MEDIACODEC_OUTPUT_DEQUEUE_TIMEOUT = 5000;
+/* The encoder is used synchronously, one frame in and one out: a software encoder needs tens of
+ * milliseconds for a 1080p frame (the first one longer), more than the decoder timeouts. */
+static const int64_t MEDIACODEC_ENCODER_DEQUEUE_TIMEOUT = 100000;
 
 /* Bound the decode dequeue retries so a stalled codec cannot spin forever. */
 static const int MEDIACODEC_DECODE_MAX_RETRIES = 100;
@@ -487,7 +490,12 @@ static BOOL mediacodec_encoder_create(wLog* log, H264_CONTEXT_MEDIACODEC* sys, i
 	                                                    AMEDIACODEC_CONFIGURE_FLAG_ENCODE);
 	mediacodec_warn(log, AMediaFormat_delete(format), "AMediaFormat_delete");
 	if (status == AMEDIA_OK)
+	{
+		WLog_Print(log, WLOG_INFO,
+		           "MediaCodec encoder configured: %" PRId32 "x%" PRId32 ", SPS/PPS repeat %s",
+		           width, height, prependHeader ? "on" : "off");
 		return TRUE;
+	}
 
 	WLog_Print(log, prependHeader ? WLOG_WARN : WLOG_ERROR,
 	           "AMediaCodec_configure (encoder, %" PRId32 "x%" PRId32 ", SPS/PPS repeat %s) failed: %d",
@@ -573,7 +581,7 @@ static BOOL mediacodec_encoder_configure(H264_CONTEXT* h264)
 	}
 
 	WLog_Print(
-	    h264->log, WLOG_DEBUG,
+	    h264->log, WLOG_INFO,
 	    "MediaCodec H.264 encoder started: %ux%u @ %d fps, %d bps, stride %d, slice-height %d",
 	    h264->width, h264->height, framerate, bitrate, sys->encoderStride, sys->encoderSliceHeight);
 	return TRUE;
@@ -782,7 +790,7 @@ static int mediacodec_compress(H264_CONTEXT* h264, const BYTE** pSrcYuv, const U
 
 	/* 1. Feed one raw frame to the encoder. */
 	const ssize_t inIdx =
-	    AMediaCodec_dequeueInputBuffer(sys->encoder, MEDIACODEC_INPUT_DEQUEUE_TIMEOUT);
+	    AMediaCodec_dequeueInputBuffer(sys->encoder, MEDIACODEC_ENCODER_DEQUEUE_TIMEOUT);
 	if (inIdx < 0)
 	{
 		/* Drain pending output buffer to unblock input queue. */
@@ -835,7 +843,7 @@ static int mediacodec_compress(H264_CONTEXT* h264, const BYTE** pSrcYuv, const U
 	{
 		AMediaCodecBufferInfo info = { 0 };
 		const ssize_t outIdx =
-		    AMediaCodec_dequeueOutputBuffer(sys->encoder, &info, MEDIACODEC_OUTPUT_DEQUEUE_TIMEOUT);
+		    AMediaCodec_dequeueOutputBuffer(sys->encoder, &info, MEDIACODEC_ENCODER_DEQUEUE_TIMEOUT);
 		if (outIdx >= 0)
 		{
 			size_t outCapacity = 0;
@@ -929,9 +937,9 @@ static int mediacodec_compress(H264_CONTEXT* h264, const BYTE** pSrcYuv, const U
 		}
 		else if (outIdx == AMEDIACODEC_INFO_TRY_AGAIN_LATER)
 		{
-			/* Output not ready yet (pipeline priming). */
-			WLog_Print(h264->log, WLOG_DEBUG,
-			           "MediaCodec encoder output not ready, dropping frame");
+			WLog_Print(h264->log, WLOG_WARN,
+			           "MediaCodec encoder gave no frame within %" PRId64 " ms (frame %" PRId64 ")",
+			           MEDIACODEC_ENCODER_DEQUEUE_TIMEOUT / 1000, sys->frameIndex);
 			return -1;
 		}
 		else

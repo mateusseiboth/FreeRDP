@@ -471,7 +471,11 @@ INT32 avc420_compress(H264_CONTEXT* h264, const BYTE* pSrcData, DWORD SrcFormat,
 		return -1;
 
 	if (!avc420_ensure_buffer(h264, nSrcStep, nSrcWidth, nSrcHeight))
+	{
+		WLog_Print(h264->log, WLOG_ERROR, "no YUV buffer for %" PRIu32 "x%" PRIu32, nSrcWidth,
+		           nSrcHeight);
 		return -1;
+	}
 
 	if (h264->encodingBuffer)
 	{
@@ -499,7 +503,10 @@ INT32 avc420_compress(H264_CONTEXT* h264, const BYTE* pSrcData, DWORD SrcFormat,
 	const RECTANGLE_16 aligned = h264_align_region(regionRect, nSrcWidth, nSrcHeight);
 	if (!yuv420_context_encode(h264->yuv, pSrcData, nSrcStep, SrcFormat, h264->iStride, pYUVData,
 	                           &aligned, 1))
+	{
+		WLog_Print(h264->log, WLOG_ERROR, "RGB to YUV420 conversion failed");
 		goto fail;
+	}
 
 	if (!detect_changes(h264->firstLumaFrameDone, h264->QP, &aligned, pYUVData, pOldYUVData,
 	                    h264->iStride, 0, meta))
@@ -515,6 +522,8 @@ INT32 avc420_compress(H264_CONTEXT* h264, const BYTE* pSrcData, DWORD SrcFormat,
 		pcYUVData[x] = pYUVData[x];
 
 	rc = h264->subsystem->Compress(h264, pcYUVData, h264->iStride, ppDstData, pDstSize);
+	if (rc < 0)
+		WLog_Print(h264->log, WLOG_ERROR, "the %s encoder failed", h264->subsystem->name);
 	if (rc >= 0)
 		h264->firstLumaFrameDone = TRUE;
 
