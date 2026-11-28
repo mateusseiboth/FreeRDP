@@ -137,6 +137,9 @@ typedef struct
 	int64_t lastInputPts; /* timestamp of the frame given to the decoder last */
 } H264_CONTEXT_MEDIACODEC;
 
+/* Room after a decoded picture for the SIMD YUV to RGB reads past the end of the last row. */
+static const size_t MEDIACODEC_YUV_READ_SLACK = 64;
+
 /* Largest encoded frame the decoder takes in one input buffer: a raw 1080p I420 frame, which an
  * encoded one does not exceed in practice (larger ones are split, see the partial flag). */
 static const int32_t MEDIACODEC_DECODER_INPUT_SIZE = 1920 * 1080 * 3 / 2;
@@ -1056,6 +1059,41 @@ static int mediacodec_compress(H264_CONTEXT* h264, const BYTE** pSrcYuv, const U
 	}
 }
 
+typedef void (*mediacodec_output_copy_fn)(BYTE* dstYuv[3], const UINT32 dstStride[3],
+                                          const uint8_t* src, int32_t width, int32_t height,
+                                          int32_t srcStride, int32_t srcSliceHeight,
+                                          int32_t cropLeft, int32_t cropTop);
+
+/* Copy the visible part of a planar I420 codec picture into tightly packed I420 planes. */
+static void mediacodec_copy_i420_cropped(BYTE* dstYuv[3], const UINT32 dstStride[3],
+                                         const uint8_t* src, int32_t width, int32_t height,
+                                         int32_t srcStride, int32_t srcSliceHeight,
+                                         int32_t cropLeft, int32_t cropTop)
+{
+	WINPR_ASSERT(dstYuv);
+	WINPR_ASSERT(dstStride);
+	WINPR_ASSERT(src);
+
+	const size_t chromaStride = (size_t)srcStride / 2;
+	const size_t lumaSize = (size_t)srcStride * (size_t)srcSliceHeight;
+	const size_t chromaSize = chromaStride * (size_t)((srcSliceHeight + 1) / 2);
+	const uint8_t* planes[3] = {
+		src + (size_t)cropTop * (size_t)srcStride + (size_t)cropLeft,
+		src + lumaSize + (size_t)(cropTop / 2) * chromaStride + (size_t)(cropLeft / 2),
+		src + lumaSize + chromaSize + (size_t)(cropTop / 2) * chromaStride + (size_t)(cropLeft / 2)
+	};
+	const size_t steps[3] = { (size_t)srcStride, chromaStride, chromaStride };
+	const size_t widths[3] = { (size_t)width, (size_t)(width + 1) / 2, (size_t)(width + 1) / 2 };
+	const int32_t heights[3] = { height, (height + 1) / 2, (height + 1) / 2 };
+
+	for (size_t plane = 0; plane < 3; plane++)
+	{
+		for (int32_t row = 0; row < heights[plane]; row++)
+			memcpy(dstYuv[plane] + (size_t)row * dstStride[plane],
+			       planes[plane] + (size_t)row * steps[plane], widths[plane]);
+	}
+}
+
 /* Software decoders (c2.android.avc.decoder) hold pictures back whatever low-latency says: the
  * picture that comes out then belongs to an earlier input, which the caller must know to draw it
  * whole instead of with the regions of the current frame. */
@@ -1263,8 +1301,8 @@ static int mediacodec_decompress(H264_CONTEXT* h264, const BYTE* pSrcData, UINT3
 				const int32_t chromaStride = sys->outputStride / 2;
 				const int32_t chromaHeight = (sys->outputSliceHeight + 1) / 2;
 				const size_t chromaSize = (size_t)chromaStride * (size_t)chromaHeight;
-				const size_t minRequiredSize =
-				    lumaSize + (size_t)sys->outputStride * (size_t)chromaHeight;
+				/* Two half-width planes (I420) or one interleaved one (NV12): the same bytes. */
+				const size_t minRequiredSize = lumaSize + 2 * chromaSize;
 
 				if (outputBufferSize < minRequiredSize)
 				{
@@ -1274,56 +1312,42 @@ static int mediacodec_decompress(H264_CONTEXT* h264, const BYTE* pSrcData, UINT3
 					return -1;
 				}
 
-				if (sys->colorFormat == COLOR_FormatYUV420Planar)
-				{
-					iStride[0] = (UINT32)sys->outputStride;
-					iStride[1] = (UINT32)chromaStride;
-					iStride[2] = (UINT32)chromaStride;
-					pYUVData[0] = outputBuffer +
-					              ((size_t)sys->cropTop * (size_t)sys->outputStride) +
-					              (size_t)sys->cropLeft;
-					pYUVData[1] = outputBuffer + lumaSize +
-					              ((size_t)(sys->cropTop / 2) * (size_t)chromaStride) +
-					              ((size_t)sys->cropLeft / 2);
-					pYUVData[2] = outputBuffer + lumaSize + chromaSize +
-					              ((size_t)(sys->cropTop / 2) * (size_t)chromaStride) +
-					              ((size_t)sys->cropLeft / 2);
-				}
-				else
-				{
-					/* SemiPlanar (NV12) or flexible YUV: deinterleave into staging I420 buffer */
-					const UINT32 dstYStride = (UINT32)sys->outputWidth;
-					const UINT32 dstUVStride = (UINT32)((sys->outputWidth + 1) / 2);
-					const size_t yBytes = (size_t)dstYStride * (size_t)sys->outputHeight;
-					const size_t uvBytes =
-					    (size_t)dstUVStride * (size_t)((sys->outputHeight + 1) / 2);
-					const size_t neededCapacity = yBytes + uvBytes * 2;
+				/* The picture is copied out of the codec buffer into one of ours, with room after
+				 * the last row: the SIMD YUV to RGB code reads up to 16 bytes past the end of a
+				 * chroma row, which past the end of the codec buffer faults. */
+				const UINT32 dstYStride = (UINT32)sys->outputWidth;
+				const UINT32 dstUVStride = (UINT32)((sys->outputWidth + 1) / 2);
+				const size_t yBytes = (size_t)dstYStride * (size_t)sys->outputHeight;
+				const size_t uvBytes = (size_t)dstUVStride * (size_t)((sys->outputHeight + 1) / 2);
+				const size_t neededCapacity = yBytes + uvBytes * 2 + MEDIACODEC_YUV_READ_SLACK;
 
-					if (sys->decodeI420Capacity < neededCapacity)
+				if (sys->decodeI420Capacity < neededCapacity)
+				{
+					BYTE* newBuf = (BYTE*)realloc(sys->decodeI420Buffer, neededCapacity);
+					if (!newBuf)
 					{
-						BYTE* newBuf = (BYTE*)realloc(sys->decodeI420Buffer, neededCapacity);
-						if (!newBuf)
-						{
-							WLog_Print(h264->log, WLOG_ERROR,
-							           "Failed to allocate I420 deinterleave buffer");
-							return -1;
-						}
-						sys->decodeI420Buffer = newBuf;
-						sys->decodeI420Capacity = neededCapacity;
+						WLog_Print(h264->log, WLOG_ERROR, "Failed to allocate the I420 picture buffer");
+						return -1;
 					}
-
-					iStride[0] = dstYStride;
-					iStride[1] = dstUVStride;
-					iStride[2] = dstUVStride;
-					pYUVData[0] = sys->decodeI420Buffer;
-					pYUVData[1] = sys->decodeI420Buffer + yBytes;
-					pYUVData[2] = sys->decodeI420Buffer + yBytes + uvBytes;
-
-					mediacodec_copy_nv12_to_i420(
-					    pYUVData, iStride, outputBuffer, sys->outputWidth, sys->outputHeight,
-					    sys->outputStride, sys->outputSliceHeight, sys->cropLeft, sys->cropTop);
-					release_current_outputbuffer(h264);
+					sys->decodeI420Buffer = newBuf;
+					sys->decodeI420Capacity = neededCapacity;
 				}
+
+				iStride[0] = dstYStride;
+				iStride[1] = dstUVStride;
+				iStride[2] = dstUVStride;
+				pYUVData[0] = sys->decodeI420Buffer;
+				pYUVData[1] = sys->decodeI420Buffer + yBytes;
+				pYUVData[2] = sys->decodeI420Buffer + yBytes + uvBytes;
+				memset(sys->decodeI420Buffer + yBytes + uvBytes * 2, 0x80, MEDIACODEC_YUV_READ_SLACK);
+
+				/* Planar (I420) is copied as is, NV12 and flexible YUV are deinterleaved. */
+				const mediacodec_output_copy_fn copy = (sys->colorFormat == COLOR_FormatYUV420Planar)
+				                                           ? mediacodec_copy_i420_cropped
+				                                           : mediacodec_copy_nv12_to_i420;
+				copy(pYUVData, iStride, outputBuffer, sys->outputWidth, sys->outputHeight,
+				     sys->outputStride, sys->outputSliceHeight, sys->cropLeft, sys->cropTop);
+				release_current_outputbuffer(h264);
 
 				h264->YUVWidth = (UINT32)sys->outputWidth;
 				h264->YUVHeight = (UINT32)sys->outputHeight;
