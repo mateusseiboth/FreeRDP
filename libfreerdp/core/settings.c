@@ -1350,12 +1350,16 @@ rdpSettings* freerdp_settings_new(DWORD flags)
 	if (!freerdp_settings_set_uint32(settings, FreeRDP_GatewayResponseTimeout, 15000))
 		goto out_fail;
 
-	if (!freerdp_settings_get_bool(settings, FreeRDP_ServerMode))
+	if (!freerdp_settings_get_bool(settings, FreeRDP_ServerMode) &&
+	    !freerdp_settings_set_bool(settings, FreeRDP_RedirectClipboard, TRUE))
+		goto out_fail;
+
+	/* The settings a server keeps for what its peer announced (remote mode) are no client of
+	 * their own: they need no home directory, which a server process may not have (Android). */
+	if (!freerdp_settings_get_bool(settings, FreeRDP_ServerMode) && !remote)
 	{
 		BOOL rc = FALSE;
 		char* path = nullptr;
-		if (!freerdp_settings_set_bool(settings, FreeRDP_RedirectClipboard, TRUE))
-			goto out_fail;
 		/* these values are used only by the client part */
 		path = GetKnownPath(KNOWN_PATH_HOME);
 		rc = freerdp_settings_set_string(settings, FreeRDP_HomePath, path);
