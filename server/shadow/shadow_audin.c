@@ -91,8 +91,11 @@ BOOL shadow_client_audin_init(rdpShadowClient* client)
 fail:
 	audin_server_context_free(audin);
 	client->audin = nullptr;
-#endif
 	return FALSE;
+#else
+	/* Built without the audio input server: nothing to open, and nothing failed. */
+	return TRUE;
+#endif
 }
 
 void shadow_client_audin_uninit(rdpShadowClient* client)

@@ -18,36 +18,73 @@
 
 #include <freerdp/config.h>
 
+#include <freerdp/log.h>
+
 #include "shadow.h"
 
 #include "shadow_channels.h"
 
+#define TAG SERVER_TAG("shadow.channels")
+
+static BOOL is_joined(rdpShadowClient* client, const char* name)
+{
+	return !name || WTSVirtualChannelManagerIsChannelJoined(client->vcm, name);
+}
+
+static BOOL open_encomsp(rdpShadowClient* client)
+{
+	return shadow_client_encomsp_init(client) >= 0;
+}
+
+static BOOL open_remdesk(rdpShadowClient* client)
+{
+	return shadow_client_remdesk_init(client) >= 0;
+}
+
+static BOOL open_rdpsnd(rdpShadowClient* client)
+{
+	return shadow_client_rdpsnd_init(client) >= 0;
+}
+
+static BOOL open_rdpgfx(rdpShadowClient* client)
+{
+	return shadow_client_rdpgfx_init(client) >= 0;
+}
+
+typedef struct
+{
+	const char* name;
+	/* the static channel the client must have joined, or nullptr for a dynamic one */
+	const char* joined;
+	BOOL (*open)(rdpShadowClient* client);
+	void (*close)(rdpShadowClient* client);
+} ShadowChannel;
+
+static const ShadowChannel CHANNELS[] = {
+	{ "encomsp", ENCOMSP_SVC_CHANNEL_NAME, open_encomsp, shadow_client_encomsp_uninit },
+	{ "remdesk", REMDESK_SVC_CHANNEL_NAME, open_remdesk, shadow_client_remdesk_uninit },
+	{ "rdpsnd", RDPSND_CHANNEL_NAME, open_rdpsnd, shadow_client_rdpsnd_uninit },
+	{ "audin", nullptr, shadow_client_audin_init, shadow_client_audin_uninit },
+	{ "rdpgfx", nullptr, open_rdpgfx, shadow_client_rdpgfx_uninit },
+};
+
+/* Every channel is optional: one that does not open is closed again and the session goes on
+ * without it (no sound, or the legacy graphics path), instead of dropping the client. */
 UINT shadow_client_channels_post_connect(rdpShadowClient* client)
 {
-	if (WTSVirtualChannelManagerIsChannelJoined(client->vcm, ENCOMSP_SVC_CHANNEL_NAME))
+	for (size_t x = 0; x < ARRAYSIZE(CHANNELS); x++)
 	{
-		if (shadow_client_encomsp_init(client) < 0)
-			return ERROR_NOT_READY;
+		const ShadowChannel* channel = &CHANNELS[x];
+		if (!is_joined(client, channel->joined))
+			continue;
+		if (channel->open(client))
+		{
+			WLog_INFO(TAG, "channel %s ready", channel->name);
+			continue;
+		}
+		WLog_WARN(TAG, "channel %s did not open: the session goes on without it", channel->name);
+		channel->close(client);
 	}
-
-	if (WTSVirtualChannelManagerIsChannelJoined(client->vcm, REMDESK_SVC_CHANNEL_NAME))
-	{
-		if (shadow_client_remdesk_init(client) < 0)
-			return ERROR_NOT_READY;
-	}
-
-	if (WTSVirtualChannelManagerIsChannelJoined(client->vcm, RDPSND_CHANNEL_NAME))
-	{
-		if (shadow_client_rdpsnd_init(client) < 0)
-			return ERROR_NOT_READY;
-	}
-
-	if (!shadow_client_audin_init(client))
-		return ERROR_NOT_READY;
-
-	if (shadow_client_rdpgfx_init(client) < 0)
-		return ERROR_NOT_READY;
-
 	return CHANNEL_RC_OK;
 }
 

@@ -642,9 +642,10 @@ static BOOL shadow_client_post_connect(freerdp_peer* peer)
 		}
 	}
 
-	if (subsystem->ClientConnect)
+	if (subsystem->ClientConnect && !subsystem->ClientConnect(subsystem, client))
 	{
-		return subsystem->ClientConnect(subsystem, client);
+		WLog_ERR(TAG, "the subsystem refused the client from %s", peer->hostname);
+		return FALSE;
 	}
 
 	return TRUE;
