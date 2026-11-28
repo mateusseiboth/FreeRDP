@@ -47,6 +47,10 @@ static const int COLOR_FormatYUV420Flexible = 0x7f420888;
 /* MediaFormat.KEY_PREPEND_HEADER_TO_SYNC_FRAMES has no NDK constant; emits SPS/PPS before every IDR
  */
 static const char* MEDIACODEC_KEY_PREPEND_HEADER = "prepend-sps-pps-to-idr-frames";
+/* Encoders without that mode (c2.android.avc.encoder, the platform's software one) refuse the
+ * whole configuration with the key: try without it, the output path then prepends the SPS/PPS
+ * it kept from the codec config buffer. */
+static const int32_t MEDIACODEC_PREPEND_HEADER_TRIES[] = { 1, 0 };
 
 /* AMEDIAFORMAT_KEY_LOW_LATENCY has no NDK constant below API 30; the string works at runtime */
 static const char* MEDIACODEC_KEY_LOW_LATENCY = "low-latency";
@@ -444,6 +448,54 @@ static int32_t mediacodec_rate(UINT32 value, int32_t fallback)
 	return (value > INT32_MAX) ? INT32_MAX : WINPR_ASSERTING_INT_CAST(int32_t, value);
 }
 
+/* Creates and configures the encoder, asking it to repeat SPS/PPS before each IDR or not.
+ * FALSE leaves no encoder behind. */
+WINPR_ATTR_NODISCARD
+static BOOL mediacodec_encoder_create(wLog* log, H264_CONTEXT_MEDIACODEC* sys, int32_t width,
+                                      int32_t height, int32_t framerate, int32_t bitrate,
+                                      int32_t prependHeader)
+{
+	sys->encoder = AMediaCodec_createEncoderByType(CODEC_NAME);
+	if (!sys->encoder)
+	{
+		WLog_Print(log, WLOG_ERROR, "AMediaCodec_createEncoderByType failed");
+		return FALSE;
+	}
+
+	AMediaFormat* format = AMediaFormat_new();
+	if (!format)
+	{
+		WLog_Print(log, WLOG_ERROR, "AMediaFormat_new failed");
+		mediacodec_encoder_release(log, sys);
+		return FALSE;
+	}
+
+	AMediaFormat_setString(format, AMEDIAFORMAT_KEY_MIME, CODEC_NAME);
+	AMediaFormat_setInt32(format, AMEDIAFORMAT_KEY_WIDTH, width);
+	AMediaFormat_setInt32(format, AMEDIAFORMAT_KEY_HEIGHT, height);
+	AMediaFormat_setInt32(format, AMEDIAFORMAT_KEY_COLOR_FORMAT, COLOR_FormatYUV420SemiPlanar);
+	AMediaFormat_setInt32(format, AMEDIAFORMAT_KEY_BIT_RATE, bitrate);
+	/* Hardware AVC encoders commonly reject CQ, so CQP requests are served as VBR. */
+	if (__builtin_available(android 28, *))
+		AMediaFormat_setInt32(format, AMEDIAFORMAT_KEY_BITRATE_MODE, MEDIACODEC_BITRATE_MODE_VBR);
+	AMediaFormat_setInt32(format, AMEDIAFORMAT_KEY_FRAME_RATE, framerate);
+	AMediaFormat_setInt32(format, AMEDIAFORMAT_KEY_I_FRAME_INTERVAL, MEDIACODEC_IFRAME_INTERVAL);
+	if (prependHeader)
+		AMediaFormat_setInt32(format, MEDIACODEC_KEY_PREPEND_HEADER, 1);
+
+	const media_status_t status = AMediaCodec_configure(sys->encoder, format, nullptr, nullptr,
+	                                                    AMEDIACODEC_CONFIGURE_FLAG_ENCODE);
+	mediacodec_warn(log, AMediaFormat_delete(format), "AMediaFormat_delete");
+	if (status == AMEDIA_OK)
+		return TRUE;
+
+	WLog_Print(log, prependHeader ? WLOG_WARN : WLOG_ERROR,
+	           "AMediaCodec_configure (encoder, %" PRId32 "x%" PRId32 ", SPS/PPS repeat %s) failed: %d",
+	           width, height, prependHeader ? "on" : "off", status);
+	mediacodec_encoder_release(log, sys);
+	return FALSE;
+}
+
 /* (Re)configure the encoder for current dimensions. */
 WINPR_ATTR_NODISCARD
 static BOOL mediacodec_encoder_configure(H264_CONTEXT* h264)
@@ -468,44 +520,14 @@ static BOOL mediacodec_encoder_configure(H264_CONTEXT* h264)
 	const int32_t framerate = mediacodec_rate(h264->FrameRate, MEDIACODEC_DEFAULT_FRAMERATE);
 	const int32_t bitrate = mediacodec_rate(h264->BitRate, MEDIACODEC_DEFAULT_BITRATE);
 
-	sys->encoder = AMediaCodec_createEncoderByType(CODEC_NAME);
-	if (!sys->encoder)
-	{
-		WLog_Print(h264->log, WLOG_ERROR, "AMediaCodec_createEncoderByType failed");
+	BOOL configured = FALSE;
+	for (size_t x = 0; !configured && (x < ARRAYSIZE(MEDIACODEC_PREPEND_HEADER_TRIES)); x++)
+		configured = mediacodec_encoder_create(h264->log, sys, width, height, framerate, bitrate,
+		                                       MEDIACODEC_PREPEND_HEADER_TRIES[x]);
+	if (!configured)
 		return FALSE;
-	}
 
-	AMediaFormat* format = AMediaFormat_new();
-	if (!format)
-	{
-		WLog_Print(h264->log, WLOG_ERROR, "AMediaFormat_new failed");
-		mediacodec_encoder_release(h264->log, sys);
-		return FALSE;
-	}
-
-	AMediaFormat_setString(format, AMEDIAFORMAT_KEY_MIME, CODEC_NAME);
-	AMediaFormat_setInt32(format, AMEDIAFORMAT_KEY_WIDTH, width);
-	AMediaFormat_setInt32(format, AMEDIAFORMAT_KEY_HEIGHT, height);
-	AMediaFormat_setInt32(format, AMEDIAFORMAT_KEY_COLOR_FORMAT, COLOR_FormatYUV420SemiPlanar);
-	AMediaFormat_setInt32(format, AMEDIAFORMAT_KEY_BIT_RATE, bitrate);
-	/* Hardware AVC encoders commonly reject CQ, so CQP requests are served as VBR. */
-	if (__builtin_available(android 28, *))
-		AMediaFormat_setInt32(format, AMEDIAFORMAT_KEY_BITRATE_MODE, MEDIACODEC_BITRATE_MODE_VBR);
-	AMediaFormat_setInt32(format, AMEDIAFORMAT_KEY_FRAME_RATE, framerate);
-	AMediaFormat_setInt32(format, AMEDIAFORMAT_KEY_I_FRAME_INTERVAL, MEDIACODEC_IFRAME_INTERVAL);
-	AMediaFormat_setInt32(format, MEDIACODEC_KEY_PREPEND_HEADER, 1);
-
-	media_status_t status = AMediaCodec_configure(sys->encoder, format, nullptr, nullptr,
-	                                              AMEDIACODEC_CONFIGURE_FLAG_ENCODE);
-	mediacodec_warn(h264->log, AMediaFormat_delete(format), "AMediaFormat_delete");
-	if (status != AMEDIA_OK)
-	{
-		WLog_Print(h264->log, WLOG_ERROR, "AMediaCodec_configure (encoder) failed: %d", status);
-		mediacodec_encoder_release(h264->log, sys);
-		return FALSE;
-	}
-
-	status = AMediaCodec_start(sys->encoder);
+	media_status_t status = AMediaCodec_start(sys->encoder);
 	if (status != AMEDIA_OK)
 	{
 		WLog_Print(h264->log, WLOG_ERROR, "AMediaCodec_start (encoder) failed: %d", status);
