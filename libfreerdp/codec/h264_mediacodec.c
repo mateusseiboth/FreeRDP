@@ -117,6 +117,7 @@ typedef struct
 	int32_t encoderHeight;
 	int32_t encoderStride; /* input buffer layout reported by the encoder */
 	int32_t encoderSliceHeight;
+	int32_t encoderColorFormat; /* input layout the encoder reports after configure */
 	int32_t encoderBitrate;
 	BOOL syncRequested;         /* an IDR was already asked for since the last configure */
 	int64_t frameIndex;         /* monotonic source for presentation timestamps */
@@ -128,7 +129,22 @@ typedef struct
 	/* encoder cached SPS/PPS header */
 	BYTE* spsPpsData;
 	size_t spsPpsSize;
+
+	/* The first frames each way are logged at INFO: what the codec really does on a device. */
+	int encodedLogged;
+	int decodedLogged;
+	int64_t decodeIndex; /* monotonic source for decoder input timestamps */
 } H264_CONTEXT_MEDIACODEC;
+
+/* Largest encoded frame the decoder takes in one input buffer: a raw 1080p I420 frame, which an
+ * encoded one does not exceed in practice (larger ones are split, see the partial flag). */
+static const int32_t MEDIACODEC_DECODER_INPUT_SIZE = 1920 * 1080 * 3 / 2;
+
+/* MediaCodec.BUFFER_FLAG_PARTIAL_FRAME: more of the same access unit follows. */
+static const uint32_t MEDIACODEC_BUFFER_FLAG_PARTIAL_FRAME = 8;
+
+/* Frames logged at INFO per (re)configure, in each direction. */
+static const int MEDIACODEC_FRAMES_LOGGED = 3;
 
 #define mediacodec_warn(log, status, what) \
 	mediacodec_warn_((log), (status), (what), __FILE__, __func__, __LINE__)
@@ -155,6 +171,9 @@ static AMediaFormat* mediacodec_format_new(wLog* log, int width, int height)
 	AMediaFormat_setInt32(format, AMEDIAFORMAT_KEY_WIDTH, width);
 	AMediaFormat_setInt32(format, AMEDIAFORMAT_KEY_HEIGHT, height);
 	AMediaFormat_setInt32(format, AMEDIAFORMAT_KEY_COLOR_FORMAT, COLOR_FormatYUV420Planar);
+	/* The decoder starts at the minimum size, which would size its input buffers for that: a
+	 * key frame of a full desktop must fit in one buffer. */
+	AMediaFormat_setInt32(format, AMEDIAFORMAT_KEY_MAX_INPUT_SIZE, MEDIACODEC_DECODER_INPUT_SIZE);
 	/* Low-latency decode for remote desktop: drop frame reordering, ask for realtime scheduling. */
 	AMediaFormat_setInt32(format, MEDIACODEC_KEY_LOW_LATENCY, 1);
 	if (__builtin_available(android 28, *))
@@ -553,6 +572,8 @@ static BOOL mediacodec_encoder_configure(H264_CONTEXT* h264)
 	/* Encoder stride/slice-height may be padded. Align stride to even for NV12. */
 	sys->encoderStride = sys->encoderWidth + (sys->encoderWidth & 1);
 	sys->encoderSliceHeight = sys->encoderHeight;
+	sys->encoderColorFormat = COLOR_FormatYUV420SemiPlanar;
+	sys->encodedLogged = 0;
 	if (__builtin_available(android 28, *))
 	{
 		AMediaFormat* inputFormat = AMediaCodec_getInputFormat(sys->encoder);
@@ -566,6 +587,12 @@ static BOOL mediacodec_encoder_configure(H264_CONTEXT* h264)
 			if (AMediaFormat_getInt32(inputFormat, AMEDIAFORMAT_KEY_SLICE_HEIGHT, &sliceHeight) &&
 			    (sliceHeight >= sys->encoderHeight))
 				sys->encoderSliceHeight = sliceHeight;
+			int32_t colorFormat = 0;
+			if (AMediaFormat_getInt32(inputFormat, AMEDIAFORMAT_KEY_COLOR_FORMAT, &colorFormat))
+				sys->encoderColorFormat = colorFormat;
+			const char* described = AMediaFormat_toString(inputFormat);
+			WLog_Print(h264->log, WLOG_INFO, "MediaCodec encoder input format: %s",
+			           described ? described : "?");
 			mediacodec_warn(h264->log, AMediaFormat_delete(inputFormat), "AMediaFormat_delete");
 		}
 	}
@@ -582,8 +609,45 @@ static BOOL mediacodec_encoder_configure(H264_CONTEXT* h264)
 
 	WLog_Print(
 	    h264->log, WLOG_INFO,
-	    "MediaCodec H.264 encoder started: %ux%u @ %d fps, %d bps, stride %d, slice-height %d",
-	    h264->width, h264->height, framerate, bitrate, sys->encoderStride, sys->encoderSliceHeight);
+	    "MediaCodec H.264 encoder started: %ux%u @ %d fps, %d bps, stride %d, slice-height %d, "
+	    "color format %d (%s)",
+	    h264->width, h264->height, framerate, bitrate, sys->encoderStride, sys->encoderSliceHeight,
+	    sys->encoderColorFormat,
+	    (sys->encoderColorFormat == COLOR_FormatYUV420Planar) ? "I420" : "NV12");
+	return TRUE;
+}
+
+/* Copy a planar I420 source frame into an I420 (COLOR_FormatYUV420Planar) encoder input,
+ * honoring the destination stride and slice height. */
+WINPR_ATTR_NODISCARD
+static BOOL mediacodec_copy_i420_to_i420(uint8_t* dst, size_t dstCapacity, const BYTE** pSrcYuv,
+                                         const UINT32* pStride, int32_t width, int32_t height,
+                                         int32_t dstStride, int32_t dstSliceHeight)
+{
+	WINPR_ASSERT(dst);
+	WINPR_ASSERT(pSrcYuv);
+	WINPR_ASSERT(pStride);
+
+	const int32_t cw = (width + 1) / 2;
+	const int32_t ch = (height + 1) / 2;
+	const size_t chromaStride = (size_t)dstStride / 2;
+	const size_t ySize = (size_t)dstStride * dstSliceHeight;
+	const size_t chromaSize = chromaStride * (size_t)((dstSliceHeight + 1) / 2);
+
+	if (dstCapacity < ySize + 2 * chromaSize)
+		return FALSE;
+
+	for (int32_t row = 0; row < height; row++)
+		memcpy(dst + (size_t)row * dstStride, pSrcYuv[0] + (size_t)row * pStride[0], (size_t)width);
+
+	for (size_t plane = 1; plane < 3; plane++)
+	{
+		uint8_t* out = dst + ySize + (plane - 1) * chromaSize;
+		for (int32_t row = 0; row < ch; row++)
+			memcpy(out + (size_t)row * chromaStride, pSrcYuv[plane] + (size_t)row * pStride[plane],
+			       (size_t)cw);
+	}
+
 	return TRUE;
 }
 
@@ -710,6 +774,41 @@ static void mediacodec_copy_nv12_to_i420(BYTE* dstYuv[3], const UINT32 dstStride
 	}
 }
 
+typedef BOOL (*mediacodec_input_copy_fn)(uint8_t* dst, size_t dstCapacity, const BYTE** pSrcYuv,
+                                         const UINT32* pStride, int32_t width, int32_t height,
+                                         int32_t dstStride, int32_t dstSliceHeight);
+
+/* The NAL unit types in an Annex B buffer, for the log ("7 8 5": SPS, PPS, IDR slice). */
+static void mediacodec_describe_nals(const uint8_t* data, size_t size, char* text, size_t length)
+{
+	size_t used = 0;
+	text[0] = '\0';
+	for (size_t i = 0; (i + 3 < size) && (used + 4 < length); i++)
+	{
+		if ((data[i] != 0) || (data[i + 1] != 0) || (data[i + 2] != 1))
+			continue;
+		used += (size_t)snprintf(text + used, length - used, "%u ", data[i + 3] & 0x1Fu);
+		i += 3;
+	}
+}
+
+/* The first frames out of the encoder, at INFO: size, key frame, NAL units, input luma. */
+static void mediacodec_log_encoded(H264_CONTEXT* h264, H264_CONTEXT_MEDIACODEC* sys,
+                                   const BYTE** pSrcYuv, const UINT32* pStride, BOOL key,
+                                   BOOL prepended, const uint8_t* data, size_t size)
+{
+	if (sys->encodedLogged >= MEDIACODEC_FRAMES_LOGGED)
+		return;
+	sys->encodedLogged++;
+	char nals[64];
+	mediacodec_describe_nals(data, size, nals, sizeof(nals));
+	const size_t center = (size_t)(h264->height / 2) * pStride[0] + h264->width / 2;
+	WLog_Print(h264->log, WLOG_INFO,
+	           "MediaCodec encoded frame %" PRId64 ": %zu bytes, key %d, SPS/PPS added %d, NALs [%s], "
+	           "input Y at 0,0 %u center %u",
+	           sys->frameIndex, size, key, prepended, nals, pSrcYuv[0][0], pSrcYuv[0][center]);
+}
+
 WINPR_ATTR_NODISCARD
 static int mediacodec_compress(H264_CONTEXT* h264, const BYTE** pSrcYuv, const UINT32* pStride,
                                BYTE** ppDstData, UINT32* pDstSize)
@@ -817,8 +916,11 @@ static int mediacodec_compress(H264_CONTEXT* h264, const BYTE** pSrcYuv, const U
 		return -1;
 	}
 
-	if (!mediacodec_copy_i420_to_nv12(inBuffer, inCapacity, pSrcYuv, pStride, width, height,
-	                                  dstStride, dstSliceHeight))
+	/* The encoder says which layout it reads after configure: planar or semi-planar. */
+	const mediacodec_input_copy_fn copy = (sys->encoderColorFormat == COLOR_FormatYUV420Planar)
+	                                          ? mediacodec_copy_i420_to_i420
+	                                          : mediacodec_copy_i420_to_nv12;
+	if (!copy(inBuffer, inCapacity, pSrcYuv, pStride, width, height, dstStride, dstSliceHeight))
 	{
 		WLog_Print(h264->log, WLOG_ERROR, "MediaCodec encoder input buffer too small for layout");
 		mediacodec_warn(h264->log,
@@ -923,6 +1025,8 @@ static int mediacodec_compress(H264_CONTEXT* h264, const BYTE** pSrcYuv, const U
 
 			*ppDstData = sys->outputData;
 			*pDstSize = WINPR_ASSERTING_INT_CAST(UINT32, totalSize);
+			mediacodec_log_encoded(h264, sys, pSrcYuv, pStride, isKeyFrame, prependSps,
+			                       sys->outputData, totalSize);
 			const media_status_t rc =
 			    AMediaCodec_releaseOutputBuffer(sys->encoder, (size_t)outIdx, FALSE);
 			if (rc != AMEDIA_OK)
@@ -949,6 +1053,25 @@ static int mediacodec_compress(H264_CONTEXT* h264, const BYTE** pSrcYuv, const U
 			return -1;
 		}
 	}
+}
+
+/* The first pictures out of the decoder, at INFO: layout and a few samples of each plane. */
+static void mediacodec_log_decoded(H264_CONTEXT* h264, H264_CONTEXT_MEDIACODEC* sys,
+                                   const BYTE** pYUVData, const UINT32* iStride, int32_t size)
+{
+	if (sys->decodedLogged >= MEDIACODEC_FRAMES_LOGGED)
+		return;
+	sys->decodedLogged++;
+	const size_t cy = (size_t)(sys->outputHeight / 2);
+	const size_t cx = (size_t)(sys->outputWidth / 2);
+	WLog_Print(h264->log, WLOG_INFO,
+	           "MediaCodec decoded input %" PRId64 ": %d bytes, %dx%d stride %d slice-height %d crop "
+	           "[%d,%d] color format %d (%s), Y 0,0 %u center %u, U center %u, V center %u",
+	           sys->decodeIndex, size, sys->outputWidth, sys->outputHeight, sys->outputStride,
+	           sys->outputSliceHeight, sys->cropLeft, sys->cropTop, sys->colorFormat,
+	           (sys->colorFormat == COLOR_FormatYUV420Planar) ? "I420" : "as NV12", pYUVData[0][0],
+	           pYUVData[0][cy * iStride[0] + cx], pYUVData[1][(cy / 2) * iStride[1] + cx / 2],
+	           pYUVData[2][(cy / 2) * iStride[2] + cx / 2]);
 }
 
 WINPR_ATTR_NODISCARD
@@ -1064,8 +1187,14 @@ static int mediacodec_decompress(H264_CONTEXT* h264, const BYTE* pSrcData, UINT3
 			memcpy(inputBuffer, &pSrcData[inputBufferCurrnetOffset], numberOfBytesToCopy);
 			inputBufferCurrnetOffset += numberOfBytesToCopy;
 
+			/* Distinct, growing timestamps: codecs pair input and output by them. */
+			const uint64_t pts = (uint64_t)sys->decodeIndex * 1000000ULL /
+			                     (uint64_t)MEDIACODEC_DEFAULT_FRAMERATE;
+			/* A frame split over buffers says so, or each piece is decoded as a whole frame. */
+			const uint32_t flags =
+			    (inputBufferCurrnetOffset < SrcSize) ? MEDIACODEC_BUFFER_FLAG_PARTIAL_FRAME : 0;
 			const media_status_t status = AMediaCodec_queueInputBuffer(
-			    sys->decoder, inputBufferId, 0, numberOfBytesToCopy, 0, 0);
+			    sys->decoder, inputBufferId, 0, numberOfBytesToCopy, pts, flags);
 			if (status != AMEDIA_OK)
 			{
 				WLog_Print(h264->log, WLOG_ERROR, "Error AMediaCodec_queueInputBuffer %d", status);
@@ -1073,6 +1202,7 @@ static int mediacodec_decompress(H264_CONTEXT* h264, const BYTE* pSrcData, UINT3
 			}
 		}
 
+		sys->decodeIndex++;
 		int outputRetries = 0;
 		while (true)
 		{
@@ -1178,6 +1308,8 @@ static int mediacodec_decompress(H264_CONTEXT* h264, const BYTE* pSrcData, UINT3
 
 				h264->YUVWidth = (UINT32)sys->outputWidth;
 				h264->YUVHeight = (UINT32)sys->outputHeight;
+				mediacodec_log_decoded(h264, sys, (const BYTE**)pYUVData, iStride,
+				                       bufferInfo.size);
 				break;
 			}
 			else if (outputBufferId == AMEDIACODEC_INFO_OUTPUT_FORMAT_CHANGED)
@@ -1193,8 +1325,11 @@ static int mediacodec_decompress(H264_CONTEXT* h264, const BYTE* pSrcData, UINT3
 			{
 				if (++outputRetries > MEDIACODEC_DECODE_MAX_RETRIES)
 				{
-					WLog_Print(h264->log, WLOG_DEBUG,
-					           "AMediaCodec_dequeueOutputBuffer no buffer ready yet");
+					WLog_Print(h264->log,
+					           (sys->decodedLogged < MEDIACODEC_FRAMES_LOGGED) ? WLOG_INFO
+					                                                           : WLOG_DEBUG,
+					           "MediaCodec decoder gave no picture for input %" PRId64,
+					           sys->decodeIndex);
 					return 0;
 				}
 			}
