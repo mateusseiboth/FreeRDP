@@ -1044,6 +1044,12 @@ TlsHandshakeResult freerdp_tls_connect_ex(rdpTls* tls, BIO* underlying, const SS
 	if (!tls_prepare(tls, underlying, methods, options, TRUE))
 		return TLS_HANDSHAKE_ERROR;
 
+#if defined(OPENSSL_IS_BORINGSSL)
+	/* Windows self-signed RDP certificates have no digitalSignature key usage, and OpenSSL and
+	 * mstsc accept them. The certificate is still checked by the callers (fingerprint prompt). */
+	SSL_set_enforce_rsa_key_usage(tls->ssl, 0);
+#endif
+
 #if !defined(OPENSSL_NO_TLSEXT)
 	const char* str = tls_get_server_name(tls);
 	void* ptr = WINPR_CAST_CONST_PTR_AWAY(str, void*);
